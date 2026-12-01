@@ -72,6 +72,19 @@ static class InstallationChecks
         var restoreRace = Fixture("restore-race"); var re = restoreRace.engine.Prepare(restoreRace.target, restoreRace.pair, source, edits); restoreRace.engine.Apply(restoreRace.game, re.Id); restoreRace.engine.Checkpoint = p => { if (p == "BeforeRestoreReplace") File.AppendAllText(restoreRace.archive, "external change"); }; Rejected(() => restoreRace.engine.Restore(restoreRace.game, re.Id)); string restoreExternal = ProjectFiles.Hash(restoreRace.archive); restoreRace.engine.Checkpoint = null; Rejected(() => restoreRace.engine.Recover(restoreRace.game, re.Id)); Check(ProjectFiles.Hash(restoreRace.archive) == restoreExternal, "Restore race overwrote external data."); scenarios.Add("last-moment-restore-change");
         var journalBad = Fixture("journal-corruption"); var jb = journalBad.engine.Prepare(journalBad.target, journalBad.pair, source, edits); File.WriteAllText(Path.Combine(Path.GetDirectoryName(journalBad.engine.BackupPath(jb)), "journal.json"), "{partial");
         try { journalBad.engine.Apply(journalBad.game, jb.Id); throw new Exception("Bad journal accepted."); } catch (JsonException) { } Check(ProjectFiles.Hash(journalBad.archive) == journalBad.hash, "Malformed journal changed game."); scenarios.Add("malformed-journal-refused");
+        if (OperatingSystem.IsWindows())
+        {
+            // SkullLoader's data02 cache: a hard link to data01's archive must not keep the replaced file alive.
+            var linked = Fixture("skullloader-link"); string cache = Path.Combine(linked.game, "data02", "music-win.gfs"); Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
+            Check(CreateHardLink(cache, linked.archive, IntPtr.Zero), "Could not create the data02 hard link.");
+            var li = linked.engine.Prepare(linked.target, linked.pair, source, edits); linked.engine.Apply(linked.game, li.Id);
+            Check(!File.Exists(cache) && ProjectFiles.Hash(linked.archive) == linked.engine.Current(linked.game)!.InstalledHash, "Apply left SkullLoader's data02 link on the replaced archive.");
+            Check(CreateHardLink(cache, linked.archive, IntPtr.Zero), "Could not recreate the data02 hard link."); linked.engine.Restore(linked.game, li.Id);
+            Check(!File.Exists(cache) && ProjectFiles.Hash(linked.archive) == linked.hash, "Restore left SkullLoader's data02 link on the replaced archive."); scenarios.Add("skullloader-data02-link-released");
+            var copied = Fixture("skullloader-copy"); string copy = Path.Combine(copied.game, "data02", "music-win.gfs"); Directory.CreateDirectory(Path.GetDirectoryName(copy)!); File.Copy(copied.archive, copy);
+            var co2 = copied.engine.Prepare(copied.target, copied.pair, source, edits); copied.engine.Apply(copied.game, co2.Id); copied.engine.Restore(copied.game, co2.Id);
+            Check(File.Exists(copy) && ProjectFiles.Hash(copy) == copied.hash, "An independent data02 archive was changed."); scenarios.Add("skullloader-data02-copy-kept");
+        }
         string loader = Path.Combine(game, "CoreMessaging.dll");
         if (File.Exists(loader) && GameLibrary.ActiveArchiveFolder(game) == "data02")
         {
@@ -84,6 +97,8 @@ static class InstallationChecks
         File.WriteAllText(Path.Combine(output, "installation-results.json"), JsonSerializer.Serialize(new { run, scenarios, realArchiveNoopExact = true, originalAndSourceUnchanged = true, liveGameInstalled = false, inGameVerified = false, backupStore = store }, new JsonSerializerOptions { WriteIndented = true }));
         Console.WriteLine($"PASS: {scenarios.Count} isolated installation/recovery scenarios; real archive no-op and payload verification; real game/source unchanged.");
     }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateHardLink(string link, string existing, IntPtr security);
     static void WriteGfs(string path, Dictionary<string, byte[]> assets)
     {
         using var stream = new MemoryStream();

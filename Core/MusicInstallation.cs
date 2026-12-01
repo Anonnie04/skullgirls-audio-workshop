@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -85,6 +87,26 @@ public sealed class MusicInstallation
         if (!File.Exists(Path.Combine(r.GameFolder, "SkullGirls.exe")) || GameLibrary.ActiveArchiveFolder(r.GameFolder) != r.ArchiveFolder) throw new IOException("The active archive location changed. Review the installation and restore its previous loader/location before continuing.");
         if (r.GameExecutableHash != null && Hash(Path.Combine(r.GameFolder, "SkullGirls.exe")) != r.GameExecutableHash) throw new IOException("The game executable changed after preparation. Review the game build before continuing.");
     }
+    // SkullLoader (CoreMessaging.dll) makes the game read <game>\data02 instead of data01. At each launch it
+    // hard-links every data01 archive that data02 lacks, and only mods' edited archives become real copies.
+    // File.Replace swaps a new file into data01, so data02\music-win.gfs would stay linked to the replaced
+    // file and the game would keep playing the old music. If data02's archive is the same file as data01's
+    // just before the swap, remove that link afterwards; SkullLoader links the new file at the next launch.
+    // A real data02 copy (a SkullLoader mod's edits) or a symbolic link is left alone.
+    private static string LoaderCache(InstallationRecord r) => Path.Combine(r.GameFolder, "data02", "music-win.gfs");
+    private static bool SharesLoaderCache(InstallationRecord r)
+    {
+        string cache = LoaderCache(r);
+        if (!r.ArchiveFolder.Equals("data01", StringComparison.OrdinalIgnoreCase) || !File.Exists(cache) || (File.GetAttributes(cache) & FileAttributes.ReparsePoint) != 0) return false;
+        return FileIdentity.Same(ArchivePath(r), cache);
+    }
+    private static void ReleaseLoaderCache(InstallationRecord r, bool cached)
+    {
+        if (!cached || !File.Exists(LoaderCache(r))) return;
+        try { File.Delete(LoaderCache(r)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { throw new IOException($"Music was changed, but SkullLoader's cached link {LoaderCache(r)} still points to the previous archive and could not be removed ({ex.Message}). Delete that file with the game closed; SkullLoader recreates it at the next launch.", ex); }
+    }
     private void Space(string location, long required)
     {
         long free = FreeBytes?.Invoke(location) ?? new DriveInfo(Path.GetPathRoot(Path.GetFullPath(location))!).AvailableFreeSpace;
@@ -147,9 +169,10 @@ public sealed class MusicInstallation
         r = Save(r, InstallState.Committing); Checkpoint?.Invoke("BeforeApplyReplace"); Active(r);
         if (Hash(ArchivePath(r)) != r.OriginalHash || Hash(Stage(r)) != r.InstalledHash || Hash(BackupPath(r)) != r.OriginalHash) throw new IOException("Apply inputs changed immediately before replacement. Recover before proceeding.");
         NoLinks(Previous(r)); if (File.Exists(Previous(r))) throw new IOException("The rollback filename changed immediately before Apply. Use Recover.");
+        bool cached = SharesLoaderCache(r);
         File.Replace(Stage(r), ArchivePath(r), Previous(r)); Checkpoint?.Invoke("AfterApplyReplace");
         if (Hash(ArchivePath(r)) != r.InstalledHash || Hash(Previous(r)) != r.OriginalHash) throw new IOException("Installed archive verification failed. Use Recover.");
-        r = Save(r, InstallState.Applied); Clean(r); return r;
+        r = Save(r, InstallState.Applied); Clean(r); ReleaseLoaderCache(r, cached); return r;
     }
     private void Clean(InstallationRecord r)
     {
@@ -170,9 +193,10 @@ public sealed class MusicInstallation
         if (Hash(stage) != r.OriginalHash || Hash(ArchivePath(r)) != r.InstalledHash) throw new IOException("Restore inputs changed. Use Recover.");
         Checkpoint?.Invoke("BeforeRestoreReplace"); Active(r);
         if (Hash(ArchivePath(r)) != r.InstalledHash || Hash(stage) != r.OriginalHash) throw new IOException("Restore inputs changed immediately before replacement. Use Recover.");
+        bool cached = SharesLoaderCache(r);
         File.Replace(stage, ArchivePath(r), null); Checkpoint?.Invoke("AfterRestoreReplace");
         if (Hash(ArchivePath(r)) != r.OriginalHash) throw new IOException("Restored archive verification failed. Use Recover.");
-        r = Save(r, InstallState.Restored); Clean(r); return r;
+        r = Save(r, InstallState.Restored); Clean(r); ReleaseLoaderCache(r, cached); return r;
     }
     public InstallationRecord Restore(string game, Guid id)
     {
@@ -187,4 +211,25 @@ public sealed class MusicInstallation
         if (r.InstalledHash != null && current == r.InstalledHash) return RestoreInternal(r);
         Save(r, InstallState.Conflict); throw new IOException("Unexplained external archive changes prevent recovery. Backups retained; no archive was overwritten.");
     }
+}
+
+// Whether two paths name the same file (hard links share a volume serial and file index). Windows only;
+// elsewhere hard-linked SkullLoader caches do not occur, so nothing is reported as shared.
+internal static class FileIdentity
+{
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct Information
+    {
+        public uint Attributes; public long Created, Accessed, Written;
+        public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out Information information);
+    private static (uint Volume, ulong Index) Of(string path)
+    {
+        using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (!GetFileInformationByHandle(handle, out var info)) throw new IOException("Could not identify " + path + ".", Marshal.GetHRForLastWin32Error());
+        return (info.VolumeSerial, (ulong)info.IndexHigh << 32 | info.IndexLow);
+    }
+    public static bool Same(string a, string b) => OperatingSystem.IsWindows() && Of(a) == Of(b);
 }
