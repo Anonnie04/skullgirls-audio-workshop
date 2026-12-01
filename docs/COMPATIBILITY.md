@@ -8,6 +8,8 @@ Local research used modern Steam app 245170, manifest build 14696341. The tested
 
 On that installation the recognized local CoreMessaging.dll hash was 014BFB8C48FA7AFBCD585A34D814011B96B289C742482A01376F56AAFA1E11D3. With that loader and data02 present, Workshop selects data02; otherwise it selects data01. The running game's loaded modules and open handles confirmed data02/music-win.gfs on this specific setup. Other custom loaders and clean-install loader requirements are unverified. No loader is included or installed by Workshop.
 
+With any other SkullLoader build, Workshop edits data01. SkullLoader then serves data02, where unmodified archives are hard links to data01. Apply and Restore replace data01/music-win.gfs with a new file, so when data02/music-win.gfs is a link to the previous file, Workshop deletes that link afterwards and SkullLoader re-links the current archive at the next launch. A data02 archive that is a real copy (edited by a SkullLoader mod) is left unchanged.
+
 The observed music-win.gfs uses Reverge Package File 1.1, alignment 1, with native stereo MS ADPCM, 140-byte blocks and 128 samples per channel per block. Sample rates vary per asset. Unsupported layouts are rejected. The editor exposes 24 music.ini-backed pairs. Arbitrary singleton music and bank replacement are not supported.
 
 ## In-game result
